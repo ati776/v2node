@@ -307,7 +307,7 @@ show_log() {
 }
 
 update_shell() {
-    wget -O /usr/bin/v2node -N --no-check-certificate https://raw.githubusercontent.com/ati776/v2node/gvboard/script/v2node.sh
+    curl -fsSL --connect-timeout 5 --max-time 20 -o /usr/bin/v2node https://raw.githubusercontent.com/ati776/v2node/gvboard/script/v2node.sh
     if [[ $? != 0 ]]; then
         echo ""
         echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
