@@ -82,11 +82,9 @@ if [[ $arch == "x86_64" || $arch == "x64" || $arch == "amd64" ]]; then
     arch="64"
 elif [[ $arch == "aarch64" || $arch == "arm64" ]]; then
     arch="arm64-v8a"
-elif [[ $arch == "s390x" ]]; then
-    arch="s390x"
 else
-    arch="64"
-    echo -e "${red}检测架构失败，使用默认架构: ${arch}${plain}"
+    echo -e "${red}不支持的架构: ${arch}，仅支持 Linux amd64 / arm64${plain}"
+    exit 1
 fi
 
 if [ "$(getconf WORD_BIT)" != '32' ] && [ "$(getconf LONG_BIT)" != '64' ] ; then
@@ -121,6 +119,26 @@ fi
 
 install_base() {
     # 优化版本：批量检查和安装包，并支持多个镜像源回退
+    probe_reachable_mirrors() {
+        local out_file="$1"
+        shift
+        : > "$out_file"
+        local entry scheme rest host port
+        for entry in "$@"; do
+            scheme="${entry%%://*}"
+            rest="${entry#*://}"
+            host="${rest%%/*}"
+            port=80
+            [[ "$scheme" == "https" ]] && port=443
+            (
+                if timeout 2 bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; then
+                    echo "$entry" >> "$out_file"
+                fi
+            ) &
+        done
+        wait
+    }
+
     apt_installed_list() {
         dpkg-query -W -f='${Package}\n' 2>/dev/null | sort
     }
@@ -146,26 +164,28 @@ install_base() {
             -o "Dir::Etc::sourceparts=-"
             -o "Dir::State::lists=${tmp_lists}"
             -o "APT::Get::List-Cleanup=0"
-            -o "Acquire::http::Timeout=15"
-            -o "Acquire::https::Timeout=15"
-            -o "Acquire::Retries=1"
+            -o "Acquire::http::Timeout=8"
+            -o "Acquire::https::Timeout=8"
+            -o "Acquire::Retries=0"
+            -o "Acquire::Languages=none"
+            -o "Acquire::ForceIPv4=true"
         )
         mkdir -p "${tmp_lists}/partial"
         : > "$tmp_list"
         if [[ x"${release}" == x"ubuntu" ]]; then
             cat >> "$tmp_list" <<EOF
-deb ${mirror}/ubuntu ${codename} main restricted universe multiverse
-deb ${mirror}/ubuntu ${codename}-updates main restricted universe multiverse
-deb ${mirror}/ubuntu ${codename}-security main restricted universe multiverse
+deb ${mirror}/ubuntu ${codename} main universe
+deb ${mirror}/ubuntu ${codename}-updates main universe
+deb ${mirror}/ubuntu ${codename}-security main universe
 EOF
         else
             cat >> "$tmp_list" <<EOF
-deb ${mirror}/debian ${codename} main contrib non-free
-deb ${mirror}/debian-security ${codename}-security main contrib non-free
+deb ${mirror}/debian ${codename} main
+deb ${mirror}/debian-security ${codename}-security main
 EOF
         fi
-        if apt-get "${apt_opts[@]}" update -y >/dev/null 2>&1 && \
-           DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install -y --no-install-recommends "${packages[@]}" >/dev/null 2>&1; then
+        if timeout 45 apt-get "${apt_opts[@]}" update -y >/dev/null 2>&1 && \
+           timeout 60 env DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install -y --no-install-recommends "${packages[@]}" >/dev/null 2>&1; then
             rm -rf "$tmp_lists"
             return 0
         fi
@@ -182,6 +202,15 @@ EOF
         fi
 
         echo "安装缺失的包: ${missing[*]}"
+
+        # 1) 先用系统已有源和缓存直接安装，通常几秒内完成
+        echo "尝试直接使用系统现有 APT 源安装..."
+        if timeout 12 env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 -o Acquire::Retries=0 -o Acquire::ForceIPv4=true install -y --no-install-recommends "${missing[@]}" >/dev/null 2>&1; then
+            mapfile -t missing < <(apt_missing_packages "${packages[@]}")
+            if [[ ${#missing[@]} -eq 0 ]]; then
+                return 0
+            fi
+        fi
 
         local codename=""
         if [[ -f /etc/os-release ]]; then
@@ -214,25 +243,30 @@ EOF
             )
         fi
 
-        local tmp_list="/tmp/v2node-apt-sources.list.$$"
+        local tmp_list="/tmp/v2node-apt-sources.list.$"
+        local reachable="/tmp/v2node-apt-reachable.$"
         local mirror
         local ok=0
         if [[ -n "$codename" ]]; then
-            for mirror in "${mirrors[@]}"; do
-                echo "尝试 APT 镜像源: ${mirror}"
-                if apt_try_mirror "$mirror" "$codename" "$tmp_list" "${missing[@]}"; then
-                    echo "APT 镜像源安装成功: ${mirror}"
-                    ok=1
-                    break
-                fi
-            done
+            echo "正在并行检测可用 APT 镜像..."
+            probe_reachable_mirrors "$reachable" "${mirrors[@]}"
+            if [[ -s "$reachable" ]]; then
+                while IFS= read -r mirror; do
+                    echo "尝试 APT 镜像源: ${mirror}"
+                    if apt_try_mirror "$mirror" "$codename" "$tmp_list" "${missing[@]}"; then
+                        echo "APT 镜像源安装成功: ${mirror}"
+                        ok=1
+                        break
+                    fi
+                done < "$reachable"
+            fi
         fi
-        rm -f "$tmp_list"
+        rm -f "$tmp_list" "$reachable"
 
         if [[ $ok -eq 0 ]]; then
             echo "尝试系统默认 APT 源..."
-            if apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 update -y >/dev/null 2>&1 && \
-               DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 install -y --no-install-recommends "${missing[@]}" >/dev/null 2>&1; then
+            if timeout 45 apt-get -o Acquire::http::Timeout=8 -o Acquire::https::Timeout=8 -o Acquire::Retries=0 -o Acquire::Languages=none -o Acquire::ForceIPv4=true update -y >/dev/null 2>&1 && \
+               timeout 60 env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=8 -o Acquire::https::Timeout=8 -o Acquire::Retries=0 -o Acquire::Languages=none -o Acquire::ForceIPv4=true install -y --no-install-recommends "${missing[@]}" >/dev/null 2>&1; then
                 ok=1
             fi
         fi
@@ -299,8 +333,8 @@ enabled=1
 gpgcheck=0
 EOF
         fi
-        if $yum_cmd --setopt=reposdir="$repo_dir" --setopt=retries=1 --setopt=timeout=15 makecache -y >/dev/null 2>&1 && \
-           $yum_cmd --setopt=reposdir="$repo_dir" --setopt=retries=1 --setopt=timeout=15 install -y --skip-broken "${packages[@]}" >/dev/null 2>&1; then
+        if timeout 45 $yum_cmd --setopt=reposdir="$repo_dir" --setopt=retries=1 --setopt=timeout=10 makecache -y >/dev/null 2>&1 && \
+           timeout 60 $yum_cmd --setopt=reposdir="$repo_dir" --setopt=retries=1 --setopt=timeout=10 install -y --skip-broken "${packages[@]}" >/dev/null 2>&1; then
             return 0
         fi
         return 1
@@ -322,7 +356,7 @@ EOF
 
         local yum_cmd="yum"
         command -v dnf >/dev/null 2>&1 && yum_cmd="dnf"
-        if $yum_cmd install -y "${missing[@]}" >/dev/null 2>&1; then
+        if timeout 30 $yum_cmd install -y "${missing[@]}" >/dev/null 2>&1; then
             return 0
         fi
 
@@ -346,22 +380,35 @@ EOF
             "http://mirrors.ustc.edu.cn|rockylinux|almalinux|centos"
             "http://repo.huaweicloud.com|rockylinux|almalinux|centos"
         )
+        local probe_urls=()
         for mirror_entry in "${mirrors[@]}"; do
-            IFS='|' read -r mirror rocky_prefix alma_prefix centos_prefix <<< "$mirror_entry"
-            case "$os_id" in
-                rocky|rockylinux) prefix="$rocky_prefix" ;;
-                almalinux|alma) prefix="$alma_prefix" ;;
-                centos|rhel|ol) prefix="$centos_prefix" ;;
-                *) prefix="$rocky_prefix" ;;
-            esac
-            echo "尝试 YUM/DNF 镜像源: ${mirror}"
-            if yum_try_mirror "$mirror" "$prefix" "$ver" "$arch" "$repo_dir" "${missing[@]}"; then
-                echo "YUM/DNF 镜像源安装成功: ${mirror}"
-                rm -rf "$repo_dir"
-                return 0
-            fi
+            probe_urls+=("${mirror_entry%%|*}")
         done
-        rm -rf "$repo_dir"
+        local reachable="/tmp/v2node-yum-reachable.$"
+        echo "正在并行检测可用 YUM/DNF 镜像..."
+        probe_reachable_mirrors "$reachable" "${probe_urls[@]}"
+        if [[ -s "$reachable" ]]; then
+            local reach_url
+            while IFS= read -r reach_url; do
+                for mirror_entry in "${mirrors[@]}"; do
+                    [[ "${mirror_entry%%|*}" == "$reach_url" ]] || continue
+                    IFS='|' read -r mirror rocky_prefix alma_prefix centos_prefix <<< "$mirror_entry"
+                    case "$os_id" in
+                        rocky|rockylinux) prefix="$rocky_prefix" ;;
+                        almalinux|alma) prefix="$alma_prefix" ;;
+                        centos|rhel|ol) prefix="$centos_prefix" ;;
+                        *) prefix="$rocky_prefix" ;;
+                    esac
+                    echo "尝试 YUM/DNF 镜像源: ${mirror}"
+                    if yum_try_mirror "$mirror" "$prefix" "$ver" "$arch" "$repo_dir" "${missing[@]}"; then
+                        echo "YUM/DNF 镜像源安装成功: ${mirror}"
+                        rm -rf "$repo_dir" "$reachable"
+                        return 0
+                    fi
+                done
+            done < "$reachable"
+        fi
+        rm -rf "$repo_dir" "$reachable"
 
         installed_list=$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | sort)
         missing=()
@@ -397,7 +444,7 @@ EOF
         echo "${mirror}/alpine/${branch}/community" >> "$repo_file"
         rm -rf /etc/apk/repositories
         cp "$repo_file" /etc/apk/repositories
-        apk update >/dev/null 2>&1 && apk add --no-cache "${packages[@]}" >/dev/null 2>&1
+        timeout 25 apk update >/dev/null 2>&1 && timeout 40 apk add --no-cache "${packages[@]}" >/dev/null 2>&1
     }
 
     need_install_apk() {
@@ -414,7 +461,7 @@ EOF
         fi
         echo "安装缺失的包: ${missing[*]}"
 
-        if apk update >/dev/null 2>&1 && apk add --no-cache "${missing[@]}" >/dev/null 2>&1; then
+        if timeout 20 apk update >/dev/null 2>&1 && timeout 40 apk add --no-cache "${missing[@]}" >/dev/null 2>&1; then
             return 0
         fi
 
@@ -429,14 +476,20 @@ EOF
             "https://repo.huaweicloud.com"
             "https://mirrors.cloud.tencent.com"
         )
-        for mirror in "${mirrors[@]}"; do
-            echo "尝试 APK 镜像源: ${mirror}"
-            if apk_try_mirror "$mirror" "$tmp_repo" "${missing[@]}"; then
-                echo "APK 镜像源安装成功: ${mirror}"
-                rm -f "$tmp_repo"
-                return 0
-            fi
-        done
+        local reachable="/tmp/v2node-apk-reachable.$"
+        echo "正在并行检测可用 APK 镜像..."
+        probe_reachable_mirrors "$reachable" "${mirrors[@]}"
+        if [[ -s "$reachable" ]]; then
+            while IFS= read -r mirror; do
+                echo "尝试 APK 镜像源: ${mirror}"
+                if apk_try_mirror "$mirror" "$tmp_repo" "${missing[@]}"; then
+                    echo "APK 镜像源安装成功: ${mirror}"
+                    rm -f "$tmp_repo" "$reachable"
+                    return 0
+                fi
+            done < "$reachable"
+        fi
+        rm -f "$reachable"
         if [[ -f "$repo_backup" ]]; then
             cp -a "$repo_backup" /etc/apk/repositories 2>/dev/null || true
         fi
@@ -467,7 +520,7 @@ EOF
         fi
         echo "安装缺失的包: ${missing[*]}"
 
-        if pacman -Sy --noconfirm >/dev/null 2>&1 && pacman -S --noconfirm --needed "${missing[@]}" >/dev/null 2>&1; then
+        if timeout 30 pacman -Sy --noconfirm >/dev/null 2>&1 && timeout 60 pacman -S --noconfirm --needed "${missing[@]}" >/dev/null 2>&1; then
             return 0
         fi
 
@@ -481,18 +534,24 @@ EOF
             "http://mirrors.ustc.edu.cn/archlinux"
             "http://repo.huaweicloud.com/archlinux"
         )
-        for mirror in "${mirrors[@]}"; do
-            echo "尝试 Pacman 镜像源: ${mirror}"
-            cat > "$tmp_list" <<EOF
+        local reachable="/tmp/v2node-pacman-reachable.$"
+        echo "正在并行检测可用 Pacman 镜像..."
+        probe_reachable_mirrors "$reachable" "${mirrors[@]}"
+        if [[ -s "$reachable" ]]; then
+            while IFS= read -r mirror; do
+                echo "尝试 Pacman 镜像源: ${mirror}"
+                cat > "$tmp_list" <<EOF
 Server = ${mirror}/\$repo/os/\$arch
 EOF
-            cp "$tmp_list" /etc/pacman.d/mirrorlist
-            if pacman -Sy --noconfirm >/dev/null 2>&1 && pacman -S --noconfirm --needed "${missing[@]}" >/dev/null 2>&1; then
-                echo "Pacman 镜像源安装成功: ${mirror}"
-                rm -f "$tmp_list"
-                return 0
-            fi
-        done
+                cp "$tmp_list" /etc/pacman.d/mirrorlist
+                if timeout 30 pacman -Sy --noconfirm >/dev/null 2>&1 && timeout 60 pacman -S --noconfirm --needed "${missing[@]}" >/dev/null 2>&1; then
+                    echo "Pacman 镜像源安装成功: ${mirror}"
+                    rm -f "$tmp_list" "$reachable"
+                    return 0
+                fi
+            done < "$reachable"
+        fi
+        rm -f "$reachable"
         if [[ -f "$mirror_backup" ]]; then
             cp -a "$mirror_backup" /etc/pacman.d/mirrorlist 2>/dev/null || true
         fi
@@ -511,11 +570,6 @@ EOF
 
     # 一次性安装所有必需的包
     if [[ x"${release}" == x"centos" ]]; then
-        # 检查并安装 epel-release（可选，pv 等包可能需要）
-        if ! rpm -q epel-release >/dev/null 2>&1; then
-            echo "安装 EPEL 源..."
-            yum install -y epel-release >/dev/null 2>&1 || true
-        fi
         need_install_yum wget curl unzip tar cronie socat ca-certificates || return 1
         update-ca-trust force-enable >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"alpine" ]]; then
@@ -597,7 +651,7 @@ download_v2node_zip() {
     local url="$1"
     local out="$2"
     if command -v pv >/dev/null 2>&1; then
-        curl -fL --retry 3 --connect-timeout 15 --max-time 300 "$url" -o "$out" && pv -s 30M -W -N "下载进度" "$out" >/dev/null
+        curl -fL --retry 3 --connect-timeout 8 --max-time 300 "$url" -o "$out" && pv -s 30M -W -N "下载进度" "$out" >/dev/null
     else
         curl -fL --retry 3 --connect-timeout 15 --max-time 300 "$url" -o "$out"
     fi
@@ -627,22 +681,18 @@ install_v2node() {
     cd /usr/local/v2node/
 
     if  [[ -z "$version_param" ]] ; then
-        last_version=$(curl -Ls "https://api.github.com/repos/ati776/v2node/releases?per_page=50" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' | grep -- '-gvboard' | head -n 1)
-        if [[ ! -n "$last_version" ]]; then
-            echo -e "${red}检测 v2node gvboard 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 v2node 版本安装${plain}"
-            exit 1
-        fi
-        echo -e "${green}检测到最新 gvboard 版本：${last_version}，开始安装...${plain}"
-        url="https://github.com/ati776/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
+        last_version="最新版"
+        echo -e "${green}开始从复刻仓库下载最新 v2node (Linux ${arch})...${plain}"
+        url="https://github.com/ati776/v2node/releases/latest/download/v2node-linux-${arch}.zip"
         if ! download_v2node_zip "$url" /usr/local/v2node/v2node-linux.zip; then
-            echo -e "${red}下载 v2node 失败，请确保你的服务器能够下载 Github 的文件${plain}"
+            echo -e "${red}下载 v2node 失败，请确保你的服务器能够访问复刻仓库 GitHub Release${plain}"
             exit 1
         fi
     else
         last_version="v${version_param#v}"
         url="https://github.com/ati776/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
         if ! download_v2node_zip "$url" /usr/local/v2node/v2node-linux.zip; then
-            echo -e "${red}下载 v2node ${last_version} 失败，请确保此版本存在${plain}"
+            echo -e "${red}下载 v2node ${last_version} 失败，请确保此版本存在于复刻仓库${plain}"
             exit 1
         fi
     fi
@@ -652,6 +702,8 @@ install_v2node() {
     fi
     rm v2node-linux.zip -f
     chmod +x v2node
+    installed_version=$(./v2node version 2>/dev/null | head -n 1 | awk '{print $2}')
+    [[ -n "$installed_version" ]] && last_version="$installed_version"
     mkdir /etc/v2node/ -p
     cp geoip.dat /etc/v2node/
     cp geosite.dat /etc/v2node/
@@ -755,18 +807,9 @@ EOF
     fi
 
 
-    local v2node_script_urls=(
-        "https://raw.githubusercontent.com/ati776/v2node/gvboard/script/v2node.sh"
-        "https://cdn.jsdelivr.net/gh/ati776/v2node@gvboard/script/v2node.sh"
-    )
-    local script_url
-    for script_url in "${v2node_script_urls[@]}"; do
-        if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$script_url" -o /usr/bin/v2node; then
-            break
-        fi
-    done
-    if [[ ! -s /usr/bin/v2node ]]; then
-        echo -e "${red}下载管理脚本 v2node.sh 失败${plain}"
+    if ! curl -fsSL --retry 2 --connect-timeout 5 --max-time 15 "https://raw.githubusercontent.com/ati776/v2node/gvboard/script/v2node.sh" -o /usr/bin/v2node || [[ ! -s /usr/bin/v2node ]]; then
+        echo -e "${red}下载管理脚本 v2node.sh 失败（仅从复刻仓库下载）${plain}"
+        exit 1
     fi
     chmod +x /usr/bin/v2node
 
@@ -790,7 +833,6 @@ EOF
     echo "v2node uninstall    - 卸载 v2node"
     echo "v2node version      - 查看 v2node 版本"
     echo "------------------------------------------"
-    curl -fsS --max-time 10 "https://api.v-50.me/counter" || true
 
     if [[ $first_install == true ]]; then
         read -rp "检测到你为第一次安装 v2node，是否自动生成 /etc/v2node/config.json？(y/n): " if_generate
