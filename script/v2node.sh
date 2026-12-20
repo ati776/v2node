@@ -5,6 +5,19 @@ green='\033[0;32m'
 yellow='\033[0;33m'
 plain='\033[0m'
 
+# 恢复终端设置，避免子命令/异常中断后终端出现不换行、错位等显示异常
+restore_tty() {
+    if command -v stty >/dev/null 2>&1; then
+        if [[ -t 0 ]]; then
+            stty sane 2>/dev/null || true
+        elif [[ -t 1 ]]; then
+            stty sane < /dev/tty 2>/dev/null || true
+        fi
+    fi
+}
+restore_tty
+trap restore_tty EXIT
+
 cur_dir=$(pwd)
 
 # check root
@@ -30,6 +43,7 @@ elif cat /proc/version | grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linu
 elif cat /proc/version | grep -Eqi "arch"; then
     release="arch"
 else
+    restore_tty
     echo -e "${red}未检测到系统版本，请联系脚本作者！${plain}\n" && exit 1
 fi
 
@@ -43,6 +57,7 @@ elif [[ $arch == "s390x" ]]; then
     arch="s390x"
 else
     arch="64"
+    restore_tty
     echo -e "${red}检测架构失败，使用默认架构: ${arch}${plain}"
 fi
 
@@ -61,17 +76,21 @@ fi
 
 if [[ x"${release}" == x"centos" ]]; then
     if [[ ${os_version} -le 6 ]]; then
+        restore_tty
         echo -e "${red}请使用 CentOS 7 或更高版本的系统！${plain}\n" && exit 1
     fi
     if [[ ${os_version} -eq 7 ]]; then
+        restore_tty
         echo -e "${red}注意： CentOS 7 无法使用hysteria1/2协议！${plain}\n"
     fi
 elif [[ x"${release}" == x"ubuntu" ]]; then
     if [[ ${os_version} -lt 16 ]]; then
+        restore_tty
         echo -e "${red}请使用 Ubuntu 16 或更高版本的系统！${plain}\n" && exit 1
     fi
 elif [[ x"${release}" == x"debian" ]]; then
     if [[ ${os_version} -lt 8 ]]; then
+        restore_tty
         echo -e "${red}请使用 Debian 8 或更高版本的系统！${plain}\n" && exit 1
     fi
 fi
@@ -125,6 +144,7 @@ update() {
     fi
     bash <(curl -Ls https://raw.githubusercontent.com/ati776/v2node/gvboard/script/install.sh) $version
     if [[ $? == 0 ]]; then
+        restore_tty
         echo -e "${green}更新完成，已自动重启 v2node，请使用 v2node log 查看运行日志${plain}"
         exit
     fi
@@ -193,6 +213,7 @@ start() {
     check_status
     if [[ $? == 0 ]]; then
         echo ""
+        restore_tty
         echo -e "${green}v2node已运行，无需再次启动，如需重启请选择重启${plain}"
     else
         if [[ x"${release}" == x"alpine" ]]; then
@@ -203,8 +224,10 @@ start() {
         sleep 2
         check_status
         if [[ $? == 0 ]]; then
+            restore_tty
             echo -e "${green}v2node 启动成功，请使用 v2node log 查看运行日志${plain}"
         else
+            restore_tty
             echo -e "${red}v2node可能启动失败，请稍后使用 v2node log 查看日志信息${plain}"
         fi
     fi
@@ -223,8 +246,10 @@ stop() {
     sleep 2
     check_status
     if [[ $? == 1 ]]; then
+        restore_tty
         echo -e "${green}v2node 停止成功${plain}"
     else
+        restore_tty
         echo -e "${red}v2node停止失败，可能是因为停止时间超过了两秒，请稍后查看日志信息${plain}"
     fi
 
@@ -242,8 +267,10 @@ restart() {
     sleep 2
     check_status
     if [[ $? == 0 ]]; then
+        restore_tty
         echo -e "${green}v2node 重启成功，请使用 v2node log 查看运行日志${plain}"
     else
+        restore_tty
         echo -e "${red}v2node可能启动失败，请稍后使用 v2node log 查看日志信息${plain}"
     fi
     if [[ $# == 0 ]]; then
@@ -269,8 +296,10 @@ enable() {
         systemctl enable v2node
     fi
     if [[ $? == 0 ]]; then
+        restore_tty
         echo -e "${green}v2node 设置开机自启成功${plain}"
     else
+        restore_tty
         echo -e "${red}v2node 设置开机自启失败${plain}"
     fi
 
@@ -286,8 +315,10 @@ disable() {
         systemctl disable v2node
     fi
     if [[ $? == 0 ]]; then
+        restore_tty
         echo -e "${green}v2node 取消开机自启成功${plain}"
     else
+        restore_tty
         echo -e "${red}v2node 取消开机自启失败${plain}"
     fi
 
@@ -298,6 +329,7 @@ disable() {
 
 show_log() {
     if [[ x"${release}" == x"alpine" ]]; then
+        restore_tty
         echo -e "${red}alpine系统暂不支持日志查看${plain}\n" && exit 1
     else
         journalctl -u v2node.service -e --no-pager -f
@@ -311,10 +343,12 @@ update_shell() {
     curl -fsSL --connect-timeout 5 --max-time 20 -o /usr/bin/v2node https://raw.githubusercontent.com/ati776/v2node/gvboard/script/v2node.sh
     if [[ $? != 0 ]]; then
         echo ""
+        restore_tty
         echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
         before_show_menu
     else
         chmod +x /usr/bin/v2node
+        restore_tty
         echo -e "${green}升级脚本成功，请重新运行脚本${plain}" && exit 0
     fi
 }
@@ -389,6 +423,7 @@ check_uninstall() {
     check_status
     if [[ $? != 2 ]]; then
         echo ""
+        restore_tty
         echo -e "${red}v2node已安装，请不要重复安装${plain}"
         if [[ $# == 0 ]]; then
             before_show_menu
@@ -403,6 +438,7 @@ check_install() {
     check_status
     if [[ $? == 2 ]]; then
         echo ""
+        restore_tty
         echo -e "${red}请先安装v2node${plain}"
         if [[ $# == 0 ]]; then
             before_show_menu
@@ -470,6 +506,7 @@ generate_v2node_config() {
     ]
 }
 EOF
+        restore_tty
         echo -e "${green}V2node 配置文件生成完成,正在重新启动服务${plain}"
         if [[ x"${release}" == x"alpine" ]]; then
             service v2node restart
@@ -480,8 +517,10 @@ EOF
         check_status
         echo -e ""
         if [[ $? == 0 ]]; then
+            restore_tty
             echo -e "${green}v2node 重启成功${plain}"
         else
+            restore_tty
             echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
         fi
 }
@@ -513,6 +552,7 @@ open_ports() {
     iptables -F 2>/dev/null
     iptables -X 2>/dev/null
     netfilter-persistent save 2>/dev/null
+    restore_tty
     echo -e "${green}放开防火墙端口成功！${plain}"
 }
 

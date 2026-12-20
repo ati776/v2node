@@ -5,6 +5,19 @@ green='\033[0;32m'
 yellow='\033[0;33m'
 plain='\033[0m'
 
+# 恢复终端设置，避免子命令/异常中断后终端出现不换行、错位等显示异常
+restore_tty() {
+    if command -v stty >/dev/null 2>&1; then
+        if [[ -t 0 ]]; then
+            stty sane 2>/dev/null || true
+        elif [[ -t 1 ]]; then
+            stty sane < /dev/tty 2>/dev/null || true
+        fi
+    fi
+}
+restore_tty
+trap restore_tty EXIT
+
 cur_dir=$(pwd)
 
 # check root
@@ -30,6 +43,7 @@ elif cat /proc/version | grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linu
 elif cat /proc/version | grep -Eqi "arch"; then
     release="arch"
 else
+    restore_tty
     echo -e "${red}未检测到系统版本，请联系脚本作者！${plain}\n" && exit 1
 fi
 
@@ -83,6 +97,7 @@ if [[ $arch == "x86_64" || $arch == "x64" || $arch == "amd64" ]]; then
 elif [[ $arch == "aarch64" || $arch == "arm64" ]]; then
     arch="arm64-v8a"
 else
+    restore_tty
     echo -e "${red}不支持的架构: ${arch}，仅支持 Linux amd64 / arm64${plain}"
     exit 1
 fi
@@ -102,17 +117,21 @@ fi
 
 if [[ x"${release}" == x"centos" ]]; then
     if [[ ${os_version} -le 6 ]]; then
+        restore_tty
         echo -e "${red}请使用 CentOS 7 或更高版本的系统！${plain}\n" && exit 1
     fi
     if [[ ${os_version} -eq 7 ]]; then
+        restore_tty
         echo -e "${red}注意： CentOS 7 无法使用hysteria1/2协议！${plain}\n"
     fi
 elif [[ x"${release}" == x"ubuntu" ]]; then
     if [[ ${os_version} -lt 16 ]]; then
+        restore_tty
         echo -e "${red}请使用 Ubuntu 16 或更高版本的系统！${plain}\n" && exit 1
     fi
 elif [[ x"${release}" == x"debian" ]]; then
     if [[ ${os_version} -lt 8 ]]; then
+        restore_tty
         echo -e "${red}请使用 Debian 8 或更高版本的系统！${plain}\n" && exit 1
     fi
 fi
@@ -295,6 +314,7 @@ install_base() {
                 fi
             done
             if [[ $ok -eq 0 ]]; then
+                restore_tty
                 echo -e "${red}依赖安装失败：请检查网络或手动安装 ${missing[*]}${plain}"
                 return 1
             fi
@@ -427,6 +447,7 @@ REPO
                 fi
             done
             if [[ $ok -eq 0 ]]; then
+                restore_tty
                 echo -e "${red}依赖安装失败：请检查网络或手动安装 ${missing[*]}${plain}"
                 return 1
             fi
@@ -489,6 +510,7 @@ REPO
                 fi
             done
             if [[ $ok -eq 0 ]]; then
+                restore_tty
                 echo -e "${red}依赖安装失败：请检查网络或手动安装 ${missing[*]}${plain}"
                 return 1
             fi
@@ -545,6 +567,7 @@ MIRROR
                 cp "$PACMAN_ORIG" /etc/pacman.d/mirrorlist 2>/dev/null || true
             fi
             if [[ $ok -eq 0 ]]; then
+                restore_tty
                 echo -e "${red}依赖安装失败：请检查网络或手动安装 ${missing[*]}${plain}"
                 return 1
             fi
@@ -624,6 +647,7 @@ generate_v2node_config() {
     ]
 }
 EOF
+        restore_tty
         echo -e "${green}V2node 配置文件生成完成,正在重新启动服务${plain}"
         if [[ x"${release}" == x"alpine" ]]; then
             service v2node restart
@@ -634,8 +658,10 @@ EOF
         check_status
         echo -e ""
         if [[ $? == 0 ]]; then
+            restore_tty
             echo -e "${green}v2node 重启成功${plain}"
         else
+            restore_tty
             echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
         fi
 }
@@ -651,16 +677,19 @@ install_v2node() {
 
     if  [[ -z "$version_param" ]] ; then
         last_version="最新版"
+        restore_tty
         echo -e "${green}开始从复刻仓库下载最新 v2node (Linux ${arch})...${plain}"
         url="https://github.com/ati776/v2node/releases/latest/download/v2node-linux-${arch}.zip"
-        if ! curl -fL --retry 2 --connect-timeout 10 --max-time 300 "$url" -o /usr/local/v2node/v2node-linux.zip; then
+        if ! curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$url" -o /usr/local/v2node/v2node-linux.zip; then
+            restore_tty
             echo -e "${red}下载 v2node 失败，请确保你的服务器能够访问复刻仓库 GitHub Release${plain}"
             exit 1
         fi
     else
         last_version="v${version_param#v}"
         url="https://github.com/ati776/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        if ! curl -fL --retry 2 --connect-timeout 10 --max-time 300 "$url" -o /usr/local/v2node/v2node-linux.zip; then
+        if ! curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$url" -o /usr/local/v2node/v2node-linux.zip; then
+            restore_tty
             echo -e "${red}下载 v2node ${last_version} 失败，请确保此版本存在于复刻仓库${plain}"
             exit 1
         fi
@@ -697,6 +726,7 @@ depend() {
 EOF
         chmod +x /etc/init.d/v2node
         rc-update add v2node default
+        restore_tty
         echo -e "${green}v2node ${last_version}${plain} 安装完成，已设置开机自启"
     else
         rm /etc/systemd/system/v2node.service -f
@@ -733,6 +763,7 @@ EOF
         systemctl daemon-reload
         systemctl stop v2node
         systemctl enable v2node
+        restore_tty
         echo -e "${green}v2node ${last_version}${plain} 安装完成，已设置开机自启"
     fi
 
@@ -740,6 +771,7 @@ EOF
         # 节点机模式：用接入码换取本机凭据（/etc/v2node/machines/，每个面板一份），节点配置由面板下发；
         # 同一面板替换原凭据，其它面板的凭据保留，/etc/v2node/config.json 中的节点同时运行
         if ! /usr/local/v2node/v2node enroll --panel "$PANEL_ARG" --code "$CODE_ARG"; then
+            restore_tty
             echo -e "${red}接入面板失败，请在面板重新生成安装命令后再试${plain}"
             exit 1
         fi
@@ -751,8 +783,10 @@ EOF
         sleep 2
         check_status
         if [[ $? == 0 ]]; then
+            restore_tty
             echo -e "${green}v2node 已以节点机模式启动，节点配置由面板下发（已接入的其它面板保持不变，v2node unenroll 可查看或移除）${plain}"
         else
+            restore_tty
             echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
         fi
         first_install=false
@@ -760,6 +794,7 @@ EOF
         # 如果通过 CLI 传入了完整参数，则直接生成配置并跳过交互
         if [[ -n "$API_HOST_ARG" && -n "$NODE_ID_ARG" && -n "$API_KEY_ARG" ]]; then
             generate_v2node_config "$API_HOST_ARG" "$NODE_ID_ARG" "$API_KEY_ARG"
+            restore_tty
             echo -e "${green}已根据参数生成 /etc/v2node/config.json${plain}"
             first_install=false
         else
@@ -776,8 +811,10 @@ EOF
         check_status
         echo -e ""
         if [[ $? == 0 ]]; then
+            restore_tty
             echo -e "${green}v2node 重启成功${plain}"
         else
+            restore_tty
             echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
         fi
         first_install=false
@@ -785,6 +822,7 @@ EOF
 
 
     if ! curl -fsSL --connect-timeout 5 --max-time 15 "https://raw.githubusercontent.com/ati776/v2node/gvboard/script/v2node.sh" -o /usr/bin/v2node || [[ ! -s /usr/bin/v2node ]]; then
+        restore_tty
         echo -e "${red}下载管理脚本 v2node.sh 失败（仅从复刻仓库下载）${plain}"
         exit 1
     fi
@@ -792,6 +830,7 @@ EOF
 
     cd $cur_dir
     rm -f install.sh
+    restore_tty
     echo "------------------------------------------"
     echo -e "管理脚本使用方法: "
     echo "------------------------------------------"
@@ -830,6 +869,8 @@ EOF
 }
 
 parse_args "$@"
+restore_tty
 echo -e "${green}开始安装${plain}"
 install_base
+restore_tty
 install_v2node "$VERSION_ARG"
