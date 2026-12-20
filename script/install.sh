@@ -120,89 +120,415 @@ elif [[ x"${release}" == x"debian" ]]; then
 fi
 
 install_base() {
-    # 优化版本：批量检查和安装包，减少系统调用
+    # 优化版本：批量检查和安装包，并支持多个镜像源回退
+    apt_installed_list() {
+        dpkg-query -W -f='${Package}\n' 2>/dev/null | sort
+    }
+
+    apt_missing_packages() {
+        local installed_list
+        installed_list=$(apt_installed_list)
+        local p
+        for p in "$@"; do
+            echo "$installed_list" | grep -q "^${p}$" || echo "$p"
+        done
+    }
+
+    apt_try_mirror() {
+        local mirror="$1"
+        local codename="$2"
+        local tmp_list="$3"
+        shift 3
+        local packages=("$@")
+        local tmp_lists="${tmp_list}.lists"
+        local apt_opts=(
+            -o "Dir::Etc::sourcelist=${tmp_list}"
+            -o "Dir::Etc::sourceparts=-"
+            -o "Dir::State::lists=${tmp_lists}"
+            -o "APT::Get::List-Cleanup=0"
+            -o "Acquire::http::Timeout=15"
+            -o "Acquire::https::Timeout=15"
+            -o "Acquire::Retries=1"
+        )
+        mkdir -p "${tmp_lists}/partial"
+        : > "$tmp_list"
+        if [[ x"${release}" == x"ubuntu" ]]; then
+            cat >> "$tmp_list" <<EOF
+deb ${mirror}/ubuntu ${codename} main restricted universe multiverse
+deb ${mirror}/ubuntu ${codename}-updates main restricted universe multiverse
+deb ${mirror}/ubuntu ${codename}-security main restricted universe multiverse
+EOF
+        else
+            cat >> "$tmp_list" <<EOF
+deb ${mirror}/debian ${codename} main contrib non-free
+deb ${mirror}/debian-security ${codename}-security main contrib non-free
+EOF
+        fi
+        if apt-get "${apt_opts[@]}" update -y >/dev/null 2>&1 && \
+           DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install -y --no-install-recommends "${packages[@]}" >/dev/null 2>&1; then
+            rm -rf "$tmp_lists"
+            return 0
+        fi
+        rm -rf "$tmp_lists"
+        return 1
+    }
+
     need_install_apt() {
         local packages=("$@")
         local missing=()
-        
-        # 批量检查已安装的包
-        local installed_list=$(dpkg-query -W -f='${Package}\n' 2>/dev/null | sort)
-        
-        for p in "${packages[@]}"; do
-            if ! echo "$installed_list" | grep -q "^${p}$"; then
-                missing+=("$p")
-            fi
-        done
-        
-        if [[ ${#missing[@]} -gt 0 ]]; then
-            echo "安装缺失的包: ${missing[*]}"
-            apt-get update -y >/dev/null 2>&1
-            DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" >/dev/null 2>&1
+        mapfile -t missing < <(apt_missing_packages "${packages[@]}")
+        if [[ ${#missing[@]} -eq 0 ]]; then
+            return 0
         fi
+
+        echo "安装缺失的包: ${missing[*]}"
+
+        local codename=""
+        if [[ -f /etc/os-release ]]; then
+            codename=$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")
+        fi
+        if [[ -z "$codename" && -f /etc/lsb-release ]]; then
+            codename=$(awk -F= '/DISTRIB_CODENAME/{print $2}' /etc/lsb-release 2>/dev/null | tr -d '"')
+        fi
+
+        local mirrors
+        if [[ x"${release}" == x"ubuntu" ]]; then
+            mirrors=(
+                "http://mirrors.aliyun.com"
+                "http://mirrors.tuna.tsinghua.edu.cn"
+                "http://mirrors.ustc.edu.cn"
+                "http://repo.huaweicloud.com"
+                "http://mirrors.cloud.tencent.com"
+                "http://mirrors.163.com"
+                "http://archive.ubuntu.com"
+            )
+        else
+            mirrors=(
+                "http://mirrors.aliyun.com"
+                "http://mirrors.tuna.tsinghua.edu.cn"
+                "http://mirrors.ustc.edu.cn"
+                "http://repo.huaweicloud.com"
+                "http://mirrors.cloud.tencent.com"
+                "http://mirrors.163.com"
+                "http://deb.debian.org"
+            )
+        fi
+
+        local tmp_list="/tmp/v2node-apt-sources.list.$$"
+        local mirror
+        local ok=0
+        if [[ -n "$codename" ]]; then
+            for mirror in "${mirrors[@]}"; do
+                echo "尝试 APT 镜像源: ${mirror}"
+                if apt_try_mirror "$mirror" "$codename" "$tmp_list" "${missing[@]}"; then
+                    echo "APT 镜像源安装成功: ${mirror}"
+                    ok=1
+                    break
+                fi
+            done
+        fi
+        rm -f "$tmp_list"
+
+        if [[ $ok -eq 0 ]]; then
+            echo "尝试系统默认 APT 源..."
+            if apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 update -y >/dev/null 2>&1 && \
+               DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 install -y --no-install-recommends "${missing[@]}" >/dev/null 2>&1; then
+                ok=1
+            fi
+        fi
+
+        mapfile -t missing < <(apt_missing_packages "${packages[@]}")
+        if [[ ${#missing[@]} -gt 0 ]]; then
+            echo -e "${red}APT 安装依赖失败，仍缺失: ${missing[*]}${plain}"
+            return 1
+        fi
+        return 0
+    }
+
+    yum_try_mirror() {
+        local mirror="$1"
+        local repo_prefix="$2"
+        local ver="$3"
+        local arch="$4"
+        local repo_dir="$5"
+        shift 5
+        local packages=("$@")
+        local yum_cmd="yum"
+        command -v dnf >/dev/null 2>&1 && yum_cmd="dnf"
+        rm -rf "$repo_dir"
+        mkdir -p "$repo_dir"
+        if [[ x"${release}" == x"centos" && "${ver%%.*}" == "7" ]]; then
+            cat > "${repo_dir}/v2node.repo" <<EOF
+[v2node-base]
+name=v2node-base
+baseurl=${mirror}/${repo_prefix}/7/os/${arch}
+enabled=1
+gpgcheck=0
+
+[v2node-updates]
+name=v2node-updates
+baseurl=${mirror}/${repo_prefix}/7/updates/${arch}
+enabled=1
+gpgcheck=0
+
+[v2node-extras]
+name=v2node-extras
+baseurl=${mirror}/${repo_prefix}/7/extras/${arch}
+enabled=1
+gpgcheck=0
+EOF
+        else
+            local branch="${ver%%.*}"
+            cat > "${repo_dir}/v2node.repo" <<EOF
+[v2node-baseos]
+name=v2node-baseos
+baseurl=${mirror}/${repo_prefix}/${branch}/BaseOS/${arch}
+enabled=1
+gpgcheck=0
+
+[v2node-appstream]
+name=v2node-appstream
+baseurl=${mirror}/${repo_prefix}/${branch}/AppStream/${arch}
+enabled=1
+gpgcheck=0
+
+[v2node-extras]
+name=v2node-extras
+baseurl=${mirror}/${repo_prefix}/${branch}/extras/${arch}
+enabled=1
+gpgcheck=0
+EOF
+        fi
+        if $yum_cmd --setopt=reposdir="$repo_dir" --setopt=retries=1 --setopt=timeout=15 makecache -y >/dev/null 2>&1 && \
+           $yum_cmd --setopt=reposdir="$repo_dir" --setopt=retries=1 --setopt=timeout=15 install -y --skip-broken "${packages[@]}" >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
     }
 
     need_install_yum() {
         local packages=("$@")
         local missing=()
-        
-        # 批量检查已安装的包
-        local installed_list=$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | sort)
-        
+        local installed_list
+        installed_list=$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | sort)
+        local p
         for p in "${packages[@]}"; do
-            if ! echo "$installed_list" | grep -q "^${p}$"; then
-                missing+=("$p")
+            echo "$installed_list" | grep -q "^${p}$" || missing+=("$p")
+        done
+        if [[ ${#missing[@]} -eq 0 ]]; then
+            return 0
+        fi
+        echo "安装缺失的包: ${missing[*]}"
+
+        local yum_cmd="yum"
+        command -v dnf >/dev/null 2>&1 && yum_cmd="dnf"
+        if $yum_cmd install -y "${missing[@]}" >/dev/null 2>&1; then
+            return 0
+        fi
+
+        local os_id="" ver=""
+        if [[ -f /etc/os-release ]]; then
+            os_id=$(. /etc/os-release 2>/dev/null; echo "${ID:-}")
+            ver=$(. /etc/os-release 2>/dev/null; echo "${VERSION_ID:-}")
+        fi
+        local arch
+        case "$(uname -m)" in
+            x86_64|x64|amd64) arch="x86_64" ;;
+            aarch64|arm64) arch="aarch64" ;;
+            *) arch=$(uname -m) ;;
+        esac
+
+        local repo_dir="/tmp/v2node-yum-repos.$$"
+        local mirror_entry mirror prefix
+        local mirrors=(
+            "http://mirrors.aliyun.com|rockylinux|almalinux|centos"
+            "http://mirrors.tuna.tsinghua.edu.cn|rocky|almalinux|centos"
+            "http://mirrors.ustc.edu.cn|rockylinux|almalinux|centos"
+            "http://repo.huaweicloud.com|rockylinux|almalinux|centos"
+        )
+        for mirror_entry in "${mirrors[@]}"; do
+            IFS='|' read -r mirror rocky_prefix alma_prefix centos_prefix <<< "$mirror_entry"
+            case "$os_id" in
+                rocky|rockylinux) prefix="$rocky_prefix" ;;
+                almalinux|alma) prefix="$alma_prefix" ;;
+                centos|rhel|ol) prefix="$centos_prefix" ;;
+                *) prefix="$rocky_prefix" ;;
+            esac
+            echo "尝试 YUM/DNF 镜像源: ${mirror}"
+            if yum_try_mirror "$mirror" "$prefix" "$ver" "$arch" "$repo_dir" "${missing[@]}"; then
+                echo "YUM/DNF 镜像源安装成功: ${mirror}"
+                rm -rf "$repo_dir"
+                return 0
             fi
         done
-        
+        rm -rf "$repo_dir"
+
+        installed_list=$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | sort)
+        missing=()
+        for p in "${packages[@]}"; do
+            echo "$installed_list" | grep -q "^${p}$" || missing+=("$p")
+        done
         if [[ ${#missing[@]} -gt 0 ]]; then
-            echo "安装缺失的包: ${missing[*]}"
-            yum install -y "${missing[@]}" >/dev/null 2>&1
+            echo -e "${red}YUM/DNF 安装依赖失败，仍缺失: ${missing[*]}${plain}"
+            return 1
         fi
+    }
+
+    apk_try_mirror() {
+        local mirror="$1"
+        local repo_file="$2"
+        shift 2
+        local packages=("$@")
+        local branch=""
+        if [[ -f /etc/alpine-release ]]; then
+            branch=$(cat /etc/alpine-release 2>/dev/null)
+            if [[ "$branch" == *.*.* ]]; then
+                branch="v${branch%.*}"
+            elif [[ "$branch" == *.* ]]; then
+                branch="v${branch}"
+            else
+                branch="edge"
+            fi
+        else
+            branch="edge"
+        fi
+        : > "$repo_file"
+        echo "${mirror}/alpine/${branch}/main" >> "$repo_file"
+        echo "${mirror}/alpine/${branch}/community" >> "$repo_file"
+        rm -rf /etc/apk/repositories
+        cp "$repo_file" /etc/apk/repositories
+        apk update >/dev/null 2>&1 && apk add --no-cache "${packages[@]}" >/dev/null 2>&1
     }
 
     need_install_apk() {
         local packages=("$@")
         local missing=()
-        
-        # 批量检查已安装的包
-        local installed_list=$(apk info 2>/dev/null | sort)
-        
+        local installed_list
+        installed_list=$(apk info 2>/dev/null | sort)
+        local p
         for p in "${packages[@]}"; do
-            if ! echo "$installed_list" | grep -q "^${p}$"; then
-                missing+=("$p")
+            echo "$installed_list" | grep -q "^${p}$" || missing+=("$p")
+        done
+        if [[ ${#missing[@]} -eq 0 ]]; then
+            return 0
+        fi
+        echo "安装缺失的包: ${missing[*]}"
+
+        if apk update >/dev/null 2>&1 && apk add --no-cache "${missing[@]}" >/dev/null 2>&1; then
+            return 0
+        fi
+
+        local repo_backup="/tmp/v2node-apk-repositories.$$"
+        cp -a /etc/apk/repositories "$repo_backup" 2>/dev/null || true
+        local tmp_repo="/tmp/v2node-apk-repo.$$"
+        local mirror
+        local mirrors=(
+            "https://mirrors.aliyun.com"
+            "https://mirrors.tuna.tsinghua.edu.cn"
+            "https://mirrors.ustc.edu.cn"
+            "https://repo.huaweicloud.com"
+            "https://mirrors.cloud.tencent.com"
+        )
+        for mirror in "${mirrors[@]}"; do
+            echo "尝试 APK 镜像源: ${mirror}"
+            if apk_try_mirror "$mirror" "$tmp_repo" "${missing[@]}"; then
+                echo "APK 镜像源安装成功: ${mirror}"
+                rm -f "$tmp_repo"
+                return 0
             fi
         done
-        
+        if [[ -f "$repo_backup" ]]; then
+            cp -a "$repo_backup" /etc/apk/repositories 2>/dev/null || true
+        fi
+        rm -f "$repo_backup" "$tmp_repo"
+
+        installed_list=$(apk info 2>/dev/null | sort)
+        missing=()
+        for p in "${packages[@]}"; do
+            echo "$installed_list" | grep -q "^${p}$" || missing+=("$p")
+        done
         if [[ ${#missing[@]} -gt 0 ]]; then
-            echo "安装缺失的包: ${missing[*]}"
-            apk add --no-cache "${missing[@]}" >/dev/null 2>&1
+            echo -e "${red}APK 安装依赖失败，仍缺失: ${missing[*]}${plain}"
+            return 1
+        fi
+    }
+
+    need_install_pacman() {
+        local packages=("$@")
+        local missing=()
+        local installed_list
+        installed_list=$(pacman -Qq 2>/dev/null | sort)
+        local p
+        for p in "${packages[@]}"; do
+            echo "$installed_list" | grep -q "^${p}$" || missing+=("$p")
+        done
+        if [[ ${#missing[@]} -eq 0 ]]; then
+            return 0
+        fi
+        echo "安装缺失的包: ${missing[*]}"
+
+        if pacman -Sy --noconfirm >/dev/null 2>&1 && pacman -S --noconfirm --needed "${missing[@]}" >/dev/null 2>&1; then
+            return 0
+        fi
+
+        local mirror_backup="/tmp/v2node-pacman-mirrorlist.$$"
+        cp -a /etc/pacman.d/mirrorlist "$mirror_backup" 2>/dev/null || true
+        local tmp_list="/tmp/v2node-pacman-mirrorlist.new.$$"
+        local mirror
+        local mirrors=(
+            "http://mirrors.aliyun.com/archlinux"
+            "http://mirrors.tuna.tsinghua.edu.cn/archlinux"
+            "http://mirrors.ustc.edu.cn/archlinux"
+            "http://repo.huaweicloud.com/archlinux"
+        )
+        for mirror in "${mirrors[@]}"; do
+            echo "尝试 Pacman 镜像源: ${mirror}"
+            cat > "$tmp_list" <<EOF
+Server = ${mirror}/\$repo/os/\$arch
+EOF
+            cp "$tmp_list" /etc/pacman.d/mirrorlist
+            if pacman -Sy --noconfirm >/dev/null 2>&1 && pacman -S --noconfirm --needed "${missing[@]}" >/dev/null 2>&1; then
+                echo "Pacman 镜像源安装成功: ${mirror}"
+                rm -f "$tmp_list"
+                return 0
+            fi
+        done
+        if [[ -f "$mirror_backup" ]]; then
+            cp -a "$mirror_backup" /etc/pacman.d/mirrorlist 2>/dev/null || true
+        fi
+        rm -f "$mirror_backup" "$tmp_list"
+
+        installed_list=$(pacman -Qq 2>/dev/null | sort)
+        missing=()
+        for p in "${packages[@]}"; do
+            echo "$installed_list" | grep -q "^${p}$" || missing+=("$p")
+        done
+        if [[ ${#missing[@]} -gt 0 ]]; then
+            echo -e "${red}Pacman 安装依赖失败，仍缺失: ${missing[*]}${plain}"
+            return 1
         fi
     }
 
     # 一次性安装所有必需的包
     if [[ x"${release}" == x"centos" ]]; then
-        # 检查并安装 epel-release
+        # 检查并安装 epel-release（可选，pv 等包可能需要）
         if ! rpm -q epel-release >/dev/null 2>&1; then
             echo "安装 EPEL 源..."
-            yum install -y epel-release >/dev/null 2>&1
+            yum install -y epel-release >/dev/null 2>&1 || true
         fi
-        need_install_yum wget curl unzip tar cronie socat ca-certificates pv
+        need_install_yum wget curl unzip tar cronie socat ca-certificates || return 1
         update-ca-trust force-enable >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"alpine" ]]; then
-        need_install_apk wget curl unzip tar socat ca-certificates pv
+        need_install_apk wget curl unzip tar socat ca-certificates pv || return 1
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"debian" ]]; then
-        need_install_apt wget curl unzip tar cron socat ca-certificates pv
+        need_install_apt wget curl unzip tar cron socat ca-certificates pv || return 1
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"ubuntu" ]]; then
-        need_install_apt wget curl unzip tar cron socat ca-certificates pv
+        need_install_apt wget curl unzip tar cron socat ca-certificates pv || return 1
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"arch" ]]; then
-        echo "更新包数据库..."
-        pacman -Sy --noconfirm >/dev/null 2>&1
-        # --needed 会跳过已安装的包，非常高效
-        echo "安装必需的包..."
-        pacman -S --noconfirm --needed wget curl unzip tar cronie socat ca-certificates pv >/dev/null 2>&1
+        need_install_pacman wget curl unzip tar cronie socat ca-certificates pv || return 1
     fi
 }
 
@@ -267,6 +593,30 @@ EOF
         fi
 }
 
+download_v2node_zip() {
+    local url="$1"
+    local out="$2"
+    if command -v pv >/dev/null 2>&1; then
+        curl -fL --retry 3 --connect-timeout 15 --max-time 300 "$url" -o "$out" && pv -s 30M -W -N "下载进度" "$out" >/dev/null
+    else
+        curl -fL --retry 3 --connect-timeout 15 --max-time 300 "$url" -o "$out"
+    fi
+}
+
+extract_zip_file() {
+    local zipfile="$1"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -o "$zipfile"
+    elif command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx unzip; then
+        busybox unzip -o "$zipfile"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -m zipfile -e "$zipfile" .
+    else
+        echo -e "${red}缺少解压工具 unzip（也没有可用的 busybox/python3 备用解压方式）${plain}"
+        return 1
+    fi
+}
+
 install_v2node() {
     local version_param="$1"
     if [[ -e /usr/local/v2node/ ]]; then
@@ -284,22 +634,22 @@ install_v2node() {
         fi
         echo -e "${green}检测到最新 gvboard 版本：${last_version}，开始安装...${plain}"
         url="https://github.com/ati776/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
-        if [[ $? -ne 0 ]]; then
+        if ! download_v2node_zip "$url" /usr/local/v2node/v2node-linux.zip; then
             echo -e "${red}下载 v2node 失败，请确保你的服务器能够下载 Github 的文件${plain}"
             exit 1
         fi
     else
         last_version="v${version_param#v}"
         url="https://github.com/ati776/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
-        if [[ $? -ne 0 ]]; then
-            echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
+        if ! download_v2node_zip "$url" /usr/local/v2node/v2node-linux.zip; then
+            echo -e "${red}下载 v2node ${last_version} 失败，请确保此版本存在${plain}"
             exit 1
         fi
     fi
 
-    unzip v2node-linux.zip
+    if ! extract_zip_file v2node-linux.zip; then
+        exit 1
+    fi
     rm v2node-linux.zip -f
     chmod +x v2node
     mkdir /etc/v2node/ -p
@@ -405,7 +755,19 @@ EOF
     fi
 
 
-    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/ati776/v2node/gvboard/script/v2node.sh
+    local v2node_script_urls=(
+        "https://raw.githubusercontent.com/ati776/v2node/gvboard/script/v2node.sh"
+        "https://cdn.jsdelivr.net/gh/ati776/v2node@gvboard/script/v2node.sh"
+    )
+    local script_url
+    for script_url in "${v2node_script_urls[@]}"; do
+        if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$script_url" -o /usr/bin/v2node; then
+            break
+        fi
+    done
+    if [[ ! -s /usr/bin/v2node ]]; then
+        echo -e "${red}下载管理脚本 v2node.sh 失败${plain}"
+    fi
     chmod +x /usr/bin/v2node
 
     cd $cur_dir
@@ -450,5 +812,8 @@ EOF
 
 parse_args "$@"
 echo -e "${green}开始安装${plain}"
-install_base
+if ! install_base; then
+    echo -e "${red}依赖安装失败，请检查服务器网络或手动安装缺失依赖后重试${plain}"
+    exit 1
+fi
 install_v2node "$VERSION_ARG"
