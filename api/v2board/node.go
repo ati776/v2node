@@ -96,6 +96,7 @@ type TlsSettings struct {
 	Provider         string   `json:"provider"`
 	DNSEnv           string   `json:"dns_env"`
 	RejectUnknownSni string   `json:"reject_unknown_sni"`
+	ALPN             []string `json:"alpn"`
 }
 
 type CertInfo struct {

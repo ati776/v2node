@@ -9,13 +9,13 @@ A v2board backend base on moddified xray-core.
 ### 一键安装
 
 ```
-wget -N https://raw.githubusercontent.com/gunzi-666/v2node/main/script/install.sh && bash install.sh
+wget -N https://raw.githubusercontent.com/ati776/v2node/main/script/install.sh && bash install.sh
 ```
 
 ### 一键安装（Gvboard 版，含审计）
 
 ```
-wget -N https://raw.githubusercontent.com/gunzi-666/v2node/gvboard/script/install.sh && bash install.sh
+wget -N https://raw.githubusercontent.com/ati776/v2node/gvboard/script/install.sh && bash install.sh
 ```
 
 Gvboard 版从 `gvboard` 分支发布，版本号带 `-gvboard` 后缀（如 `v0.4.9-gvboard.1`），以预发布版本发布，不会成为常规版本的“最新版”。安装、`v2node update` 只会安装 Gvboard 版；指定版本时请写完整版本号。
@@ -25,7 +25,7 @@ Gvboard 版从 `gvboard` 分支发布，版本号带 `-gvboard` 后缀（如 `v0
 Gvboard 面板在系统配置“节点”中开启“节点机一次性接入”后，在“服务器 → 节点机”添加节点机，复制面板生成的命令在服务器上以 root 执行即可：
 
 ```
-wget -N https://raw.githubusercontent.com/gunzi-666/v2node/gvboard/script/install.sh && bash install.sh --panel https://panel.example.com --code 面板生成的接入码
+wget -N https://raw.githubusercontent.com/ati776/v2node/gvboard/script/install.sh && bash install.sh --panel https://panel.example.com --code 面板生成的接入码
 ```
 
 - 接入码 30 分钟内有效、只能使用一次；接入后本机凭据保存在 `/etc/v2node/machines/`（每个面板一个文件，仅 root 可读），不需要通讯密钥，也不需要编写配置文件。已安装的 v2node 也可以直接执行 `v2node enroll --panel 面板地址 --code 接入码` 后重启。

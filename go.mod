@@ -258,5 +258,5 @@ require (
 
 replace (
 	github.com/xtls/reality => github.com/wyx2685/REALITY v0.0.0-20261102081311-25ea3c0fa255
-	github.com/xtls/xray-core v1.261031.0 => github.com/gunzi-666/Xray-core v0.0.0-20261210084254-196d1b76bed3
+	github.com/xtls/xray-core v1.261031.0 => github.com/ati776/Xray-core v1.261031.0-ati776.1
 )
