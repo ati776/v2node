@@ -118,71 +118,445 @@ elif [[ x"${release}" == x"debian" ]]; then
 fi
 
 install_base() {
-    # 优化版本：批量检查和安装包，减少系统调用
+    # 多源依赖安装：保持原有依赖顺序；并发探测可用镜像，按顺序自动回退
+    local PROBED_MIRRORS=()
+    local APT_STATE_DIR=""
+    local APT_CANDIDATES=()
+    local APT_SELECTED=""
+    local APT_CODENAME=""
+    local YUM_TMP=""
+    local YUM_CANDIDATES=()
+    local YUM_SELECTED=""
+    local YUM_PATH_PREFIX=""
+    local APK_CANDIDATES=()
+    local APK_SELECTED=""
+    local APK_BRANCH=""
+    local PACMAN_SYNCED=0
+    local PACMAN_ORIG=""
+
+    cleanup_dep_tmp() {
+        [[ -n "$APT_STATE_DIR" && -d "$APT_STATE_DIR" ]] && rm -rf "$APT_STATE_DIR"
+        [[ -n "$YUM_TMP" && -d "$YUM_TMP" ]] && rm -rf "$YUM_TMP"
+    }
+    trap cleanup_dep_tmp EXIT
+
+    now_ms() {
+        if [[ -n "${EPOCHREALTIME:-}" ]]; then
+            local t="${EPOCHREALTIME/,/.}"
+            local sec="${t%.*}" frac="${t#*.}"
+            frac="${frac}000"
+            echo $(( 10#${sec} * 1000 + 10#${frac:0:3} ))
+        else
+            local ns
+            ns=$(date +%s%N 2>/dev/null)
+            if [[ "$ns" =~ ^[0-9]+$ ]]; then
+                echo $(( ns / 1000000 ))
+            else
+                echo $(( $(date +%s) * 1000 ))
+            fi
+        fi
+    }
+
+    probe_http_speed() {
+        local url="$1" path="$2"
+        local host="${url#http://}"; host="${host#https://}"; host="${host%%/*}"
+        local tmpf start end bytes
+        tmpf=$(mktemp)
+        start=$(now_ms)
+        if timeout 4 bash -c "exec 3<>/dev/tcp/${host}/80 || exit 1; printf 'GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n' '$path' '$host' >&3; cat <&3 > '$tmpf'" >/dev/null 2>&1; then
+            end=$(now_ms)
+            bytes=$(wc -c < "$tmpf" 2>/dev/null || echo 0)
+            if [[ "$bytes" -gt 2000 ]]; then
+                echo $(( end - start ))
+            fi
+        fi
+        rm -f "$tmpf"
+    }
+
+    probe_mirror_entries() {
+        local tmpd n=0 entry url rest path meta ms
+        tmpd=$(mktemp -d)
+        for entry in "$@"; do
+            url="${entry%%|*}"
+            rest="${entry#*|}"
+            path="${rest%%|*}"
+            meta="${rest#*|}"
+            ( ms=$(probe_http_speed "$url" "$path"); [[ -n "$ms" ]] && echo "${ms}|${url}|${meta}" > "${tmpd}/${n}.res" ) &
+            n=$((n + 1))
+        done
+        wait
+        PROBED_MIRRORS=()
+        if compgen -G "${tmpd}/*.res" >/dev/null; then
+            while IFS='|' read -r ms url meta; do
+                PROBED_MIRRORS+=("${url}|${meta}")
+            done < <(cat "${tmpd}"/*.res | sort -t'|' -k1,1n)
+        fi
+        rm -rf "$tmpd"
+    }
+
+    apt_codename() {
+        local cn=""
+        if [[ -r /etc/os-release ]]; then
+            cn=$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")
+        fi
+        if [[ -z "$cn" && -r /etc/lsb-release ]]; then
+            cn=$(. /etc/lsb-release 2>/dev/null; echo "${DISTRIB_CODENAME:-}")
+        fi
+        if [[ -z "$cn" ]]; then
+            cn=$(lsb_release -sc 2>/dev/null || true)
+        fi
+        echo "$cn"
+    }
+
+    apt_write_sources() {
+        local base="$1" distro="$2" cn="$3" file="$4"
+        : > "$file"
+        if [[ "$distro" == "debian" ]]; then
+            echo "deb ${base}/debian ${cn} main" >> "$file"
+        else
+            echo "deb ${base}/ubuntu ${cn} main universe" >> "$file"
+        fi
+    }
+
+    apt_run() {
+        local base="$1"; shift
+        local packages=("$@")
+        local cn="$APT_CODENAME"
+        [[ -z "$cn" ]] && cn=$(apt_codename)
+        [[ -z "$cn" ]] && return 1
+        if [[ -z "$APT_STATE_DIR" ]]; then
+            APT_STATE_DIR=$(mktemp -d)
+        fi
+        mkdir -p "$APT_STATE_DIR/lists/partial"
+        local src="$APT_STATE_DIR/sources.list"
+        apt_write_sources "$base" "${release}" "$cn" "$src"
+        local opts=(
+            -o "Dir::State::lists=$APT_STATE_DIR/lists"
+            -o "Dir::Etc::sourcelist=$src"
+            -o "Dir::Etc::sourceparts=-"
+            -o "APT::Get::List-Cleanup=0"
+            -o "Acquire::Languages=none"
+            -o "Acquire::http::Timeout=8"
+            -o "Acquire::https::Timeout=8"
+            -o "Acquire::Retries=0"
+            -o "Acquire::ForceIPv4=true"
+        )
+        # 同一个源已更新过索引时直接安装，避免重复 update
+        if [[ "$base" == "$APT_SELECTED" && -f "$APT_STATE_DIR/ready" ]]; then
+            DEBIAN_FRONTEND=noninteractive timeout 60 apt-get "${opts[@]}" install -y --no-install-recommends "${packages[@]}" >/dev/null 2>&1 && return 0
+        fi
+        rm -rf "$APT_STATE_DIR/lists"; mkdir -p "$APT_STATE_DIR/lists/partial"
+        rm -f "$APT_STATE_DIR/ready"
+        timeout 35 apt-get "${opts[@]}" update -qq >/dev/null 2>&1 || return 1
+        : > "$APT_STATE_DIR/ready"
+        DEBIAN_FRONTEND=noninteractive timeout 60 apt-get "${opts[@]}" install -y --no-install-recommends "${packages[@]}" >/dev/null 2>&1
+    }
+
     need_install_apt() {
         local packages=("$@")
         local missing=()
-        
-        # 批量检查已安装的包
-        local installed_list=$(dpkg-query -W -f='${Package}\n' 2>/dev/null | sort)
-        
+        local p installed_list
+        installed_list=$(dpkg-query -W -f='${Status}\t${Package}\n' 2>/dev/null | awk -F'\t' '$1=="install ok installed"{print $2}' | sort)
         for p in "${packages[@]}"; do
-            if ! echo "$installed_list" | grep -q "^${p}$"; then
+            if ! grep -qx "$p" <<< "$installed_list"; then
                 missing+=("$p")
             fi
         done
-        
         if [[ ${#missing[@]} -gt 0 ]]; then
             echo "安装缺失的包: ${missing[*]}"
-            apt-get update -y >/dev/null 2>&1
-            DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" >/dev/null 2>&1
+            if [[ ${#APT_CANDIDATES[@]} -eq 0 ]]; then
+                APT_CODENAME=$(apt_codename)
+                local mirrors entries entry mpath
+                if [[ "${release}" == "debian" ]]; then
+                    mirrors=(http://mirrors.aliyun.com http://mirrors.tuna.tsinghua.edu.cn http://mirrors.ustc.edu.cn http://repo.huaweicloud.com http://mirrors.cloud.tencent.com http://deb.debian.org)
+                    mpath="/debian/dists/${APT_CODENAME}/InRelease"
+                else
+                    mirrors=(http://mirrors.aliyun.com http://mirrors.tuna.tsinghua.edu.cn http://mirrors.ustc.edu.cn http://repo.huaweicloud.com http://mirrors.cloud.tencent.com http://archive.ubuntu.com)
+                    mpath="/ubuntu/dists/${APT_CODENAME}/InRelease"
+                fi
+                entries=()
+                for entry in "${mirrors[@]}"; do
+                    entries+=("${entry}|${mpath}|")
+                done
+                probe_mirror_entries "${entries[@]}"
+                APT_CANDIDATES=()
+                for entry in "${PROBED_MIRRORS[@]}"; do
+                    APT_CANDIDATES+=("${entry%%|*}")
+                done
+                [[ ${#APT_CANDIDATES[@]} -eq 0 ]] && APT_CANDIDATES=("${mirrors[@]}")
+            fi
+            local base ok=0
+            for base in "${APT_CANDIDATES[@]}"; do
+                if apt_run "$base" "${missing[@]}"; then
+                    APT_SELECTED="$base"
+                    echo "已使用软件源: $base"
+                    ok=1
+                    break
+                fi
+            done
+            if [[ $ok -eq 0 ]]; then
+                echo -e "${red}依赖安装失败：请检查网络或手动安装 ${missing[*]}${plain}"
+                return 1
+            fi
         fi
+        return 0
+    }
+
+    yum_write_repos() {
+        local base="$1" prefix="$2" ver="$3" arch="$4" dir="$5"
+        mkdir -p "$dir"
+        : > "$dir/v2node.repo"
+        if [[ "$ver" == "7" ]]; then
+            cat >> "$dir/v2node.repo" <<REPO
+[base]
+name=V2node Base
+baseurl=${base}/${prefix}/${ver}/os/${arch}/
+enabled=1
+gpgcheck=0
+[updates]
+name=V2node Updates
+baseurl=${base}/${prefix}/${ver}/updates/${arch}/
+enabled=1
+gpgcheck=0
+[extras]
+name=V2node Extras
+baseurl=${base}/${prefix}/${ver}/extras/${arch}/
+enabled=1
+gpgcheck=0
+REPO
+        else
+            cat >> "$dir/v2node.repo" <<REPO
+[baseos]
+name=V2node BaseOS
+baseurl=${base}/${prefix}/${ver}/BaseOS/${arch}/
+enabled=1
+gpgcheck=0
+[appstream]
+name=V2node AppStream
+baseurl=${base}/${prefix}/${ver}/AppStream/${arch}/
+enabled=1
+gpgcheck=0
+[extras]
+name=V2node Extras
+baseurl=${base}/${prefix}/${ver}/extras/${arch}/
+enabled=1
+gpgcheck=0
+[epel]
+name=V2node EPEL
+baseurl=${base}/epel/${ver}/Everything/${arch}/
+enabled=1
+gpgcheck=0
+REPO
+        fi
+    }
+
+    yum_run() {
+        local base="$1"; shift
+        local packages=("$@")
+        local ver="${os_version%%.*}" arch
+        arch=$(uname -m)
+        [[ -z "$ver" ]] && ver=8
+        local yum_cmd; yum_cmd=$(command -v dnf || command -v yum || true)
+        [[ -z "$yum_cmd" ]] && return 1
+        [[ -z "$YUM_TMP" ]] && YUM_TMP=$(mktemp -d)
+        local dir="$YUM_TMP/repos_$(echo "$base$ver" | md5sum | cut -c1-8)"
+        yum_write_repos "$base" "$YUM_PATH_PREFIX" "$ver" "$arch" "$dir"
+        mkdir -p "$YUM_TMP/cache"
+        timeout 45 "$yum_cmd" --setopt=reposdir="$dir" --setopt=cachedir="$YUM_TMP/cache" --setopt=metadata_expire=1h -y install "${packages[@]}" >/dev/null 2>&1
     }
 
     need_install_yum() {
         local packages=("$@")
         local missing=()
-        
-        # 批量检查已安装的包
-        local installed_list=$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | sort)
-        
+        local p installed_list
+        installed_list=$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | sort)
         for p in "${packages[@]}"; do
-            if ! echo "$installed_list" | grep -q "^${p}$"; then
+            if ! grep -qx "$p" <<< "$installed_list"; then
                 missing+=("$p")
             fi
         done
-        
         if [[ ${#missing[@]} -gt 0 ]]; then
             echo "安装缺失的包: ${missing[*]}"
-            yum install -y "${missing[@]}" >/dev/null 2>&1
+            local id="centos"
+            if [[ -r /etc/os-release ]]; then
+                id=$(. /etc/os-release 2>/dev/null; echo "${ID:-centos}")
+            fi
+            case "$id" in
+                centos) YUM_PATH_PREFIX="centos" ;;
+                rocky) YUM_PATH_PREFIX="rocky" ;;
+                almalinux) YUM_PATH_PREFIX="almalinux" ;;
+                *) YUM_PATH_PREFIX="centos" ;;
+            esac
+            if [[ ${#YUM_CANDIDATES[@]} -eq 0 ]]; then
+                local raw=() entries=() entry ver path arch base prefix
+                if [[ "$id" == "rocky" ]]; then
+                    raw=("http://mirrors.aliyun.com|rockylinux" "http://mirrors.tuna.tsinghua.edu.cn|rocky" "http://mirrors.ustc.edu.cn|rockylinux" "http://repo.huaweicloud.com|rockylinux")
+                elif [[ "$id" == "almalinux" ]]; then
+                    raw=("http://mirrors.aliyun.com|almalinux" "http://mirrors.tuna.tsinghua.edu.cn|almalinux" "http://mirrors.ustc.edu.cn|almalinux" "http://repo.huaweicloud.com|almalinux")
+                else
+                    raw=("http://mirrors.aliyun.com|centos" "http://mirrors.tuna.tsinghua.edu.cn|centos" "http://mirrors.ustc.edu.cn|centos" "http://repo.huaweicloud.com|centos")
+                fi
+                ver="${os_version%%.*}"; [[ -z "$ver" ]] && ver=8
+                arch=$(uname -m)
+                entries=()
+                for entry in "${raw[@]}"; do
+                    base="${entry%%|*}"; prefix="${entry##*|}"
+                    if [[ "$ver" == "7" ]]; then
+                        path="/${prefix}/${ver}/os/${arch}/repodata/repomd.xml"
+                    else
+                        path="/${prefix}/${ver}/BaseOS/${arch}/repodata/repomd.xml"
+                    fi
+                    entries+=("${base}|${path}|${prefix}")
+                done
+                probe_mirror_entries "${entries[@]}"
+                YUM_CANDIDATES=()
+                for entry in "${PROBED_MIRRORS[@]}"; do
+                    YUM_CANDIDATES+=("${entry}")
+                done
+                [[ ${#YUM_CANDIDATES[@]} -eq 0 ]] && YUM_CANDIDATES=("${raw[@]}")
+            fi
+            local entry base prefix ok=0
+            for entry in "${YUM_CANDIDATES[@]}"; do
+                base="${entry%%|*}"; prefix="${entry##*|}"
+                YUM_PATH_PREFIX="$prefix"
+                if yum_run "$base" "${missing[@]}"; then
+                    YUM_SELECTED="$base"
+                    echo "已使用软件源: $base"
+                    ok=1
+                    break
+                fi
+            done
+            if [[ $ok -eq 0 ]]; then
+                echo -e "${red}依赖安装失败：请检查网络或手动安装 ${missing[*]}${plain}"
+                return 1
+            fi
         fi
+        return 0
+    }
+
+    apk_branch() {
+        local v=""
+        [[ -r /etc/alpine-release ]] && v=$(cat /etc/alpine-release)
+        if [[ "$v" =~ ^([0-9]+\.[0-9]+) ]]; then
+            echo "v${BASH_REMATCH[1]}"
+        else
+            echo "edge"
+        fi
+    }
+
+    apk_run() {
+        local base="$1"; shift
+        local packages=("$@")
+        [[ -z "$APK_BRANCH" ]] && APK_BRANCH=$(apk_branch)
+        timeout 35 apk add --no-cache --repository "${base}/alpine/${APK_BRANCH}/main" --repository "${base}/alpine/${APK_BRANCH}/community" "${packages[@]}" >/dev/null 2>&1
     }
 
     need_install_apk() {
         local packages=("$@")
         local missing=()
-        
-        # 批量检查已安装的包
-        local installed_list=$(apk info 2>/dev/null | sort)
-        
+        local p installed_list
+        installed_list=$(apk info 2>/dev/null | sort)
         for p in "${packages[@]}"; do
-            if ! echo "$installed_list" | grep -q "^${p}$"; then
+            if ! grep -qx "$p" <<< "$installed_list"; then
                 missing+=("$p")
             fi
         done
-        
         if [[ ${#missing[@]} -gt 0 ]]; then
             echo "安装缺失的包: ${missing[*]}"
-            apk add --no-cache "${missing[@]}" >/dev/null 2>&1
+            if [[ ${#APK_CANDIDATES[@]} -eq 0 ]]; then
+                local mirrors=(http://mirrors.aliyun.com http://mirrors.tuna.tsinghua.edu.cn http://mirrors.ustc.edu.cn http://repo.huaweicloud.com http://mirrors.cloud.tencent.com http://dl-cdn.alpinelinux.org)
+                local entries=() entry mpath
+                APK_BRANCH=$(apk_branch)
+                mpath="/alpine/${APK_BRANCH}/main/$(uname -m)/APKINDEX.tar.gz"
+                entries=()
+                for entry in "${mirrors[@]}"; do
+                    entries+=("${entry}|${mpath}|")
+                done
+                probe_mirror_entries "${entries[@]}"
+                APK_CANDIDATES=()
+                for entry in "${PROBED_MIRRORS[@]}"; do
+                    APK_CANDIDATES+=("${entry%%|*}")
+                done
+                [[ ${#APK_CANDIDATES[@]} -eq 0 ]] && APK_CANDIDATES=("${mirrors[@]}")
+            fi
+            local base ok=0
+            for base in "${APK_CANDIDATES[@]}"; do
+                if apk_run "$base" "${missing[@]}"; then
+                    APK_SELECTED="$base"
+                    echo "已使用软件源: $base"
+                    ok=1
+                    break
+                fi
+            done
+            if [[ $ok -eq 0 ]]; then
+                echo -e "${red}依赖安装失败：请检查网络或手动安装 ${missing[*]}${plain}"
+                return 1
+            fi
         fi
+        return 0
     }
 
-    # 一次性安装所有必需的包
+    need_install_pacman() {
+        local packages=("$@")
+        local missing=()
+        local p
+        for p in "${packages[@]}"; do
+            if ! pacman -Q "$p" >/dev/null 2>&1; then
+                missing+=("$p")
+            fi
+        done
+        if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "安装缺失的包: ${missing[*]}"
+            local mirrors=(http://mirrors.aliyun.com http://mirrors.tuna.tsinghua.edu.cn http://mirrors.ustc.edu.cn http://repo.huaweicloud.com)
+            local entries=() entry mpath candidates=()
+            mpath="/archlinux/core/os/$(uname -m)/core.db"
+            for entry in "${mirrors[@]}"; do
+                entries+=("${entry}|${mpath}|")
+            done
+            probe_mirror_entries "${entries[@]}"
+            for entry in "${PROBED_MIRRORS[@]}"; do
+                candidates+=("${entry%%|*}")
+            done
+            [[ ${#candidates[@]} -eq 0 ]] && candidates=("${mirrors[@]}")
+            if [[ -z "$YUM_TMP" ]]; then YUM_TMP=$(mktemp -d); fi
+            if [[ -z "$PACMAN_ORIG" && -f /etc/pacman.d/mirrorlist ]]; then
+                PACMAN_ORIG="$YUM_TMP/mirrorlist.orig"
+                cp /etc/pacman.d/mirrorlist "$PACMAN_ORIG" 2>/dev/null || true
+            fi
+            local base ok=0
+            for base in "${candidates[@]}"; do
+                if [[ -n "$PACMAN_ORIG" && -f "$PACMAN_ORIG" ]]; then
+                    mkdir -p /etc/pacman.d
+                    cat > /etc/pacman.d/mirrorlist <<MIRROR
+Server = ${base}/archlinux/\$repo/os/\$arch
+MIRROR
+                fi
+                if [[ $PACMAN_SYNCED -eq 0 ]]; then
+                    timeout 35 pacman -Sy --noconfirm >/dev/null 2>&1 || { continue; }
+                    PACMAN_SYNCED=1
+                fi
+                if timeout 60 pacman -S --noconfirm --needed "${missing[@]}" >/dev/null 2>&1; then
+                    echo "已使用软件源: $base"
+                    ok=1
+                    break
+                fi
+            done
+            if [[ $ok -eq 0 && -n "$PACMAN_ORIG" && -f "$PACMAN_ORIG" ]]; then
+                cp "$PACMAN_ORIG" /etc/pacman.d/mirrorlist 2>/dev/null || true
+            fi
+            if [[ $ok -eq 0 ]]; then
+                echo -e "${red}依赖安装失败：请检查网络或手动安装 ${missing[*]}${plain}"
+                return 1
+            fi
+        fi
+        return 0
+    }
+
+    # 原依赖顺序安装（与之前保持一致）
     if [[ x"${release}" == x"centos" ]]; then
-        # 检查并安装 epel-release
         if ! rpm -q epel-release >/dev/null 2>&1; then
             echo "安装 EPEL 源..."
-            yum install -y epel-release >/dev/null 2>&1
+            need_install_yum epel-release >/dev/null 2>&1 || true
         fi
         need_install_yum wget curl unzip tar cronie socat ca-certificates pv
         update-ca-trust force-enable >/dev/null 2>&1 || true
@@ -200,12 +574,8 @@ install_base() {
         update-ca-certificates >/dev/null 2>&1 || true
         need_install_apt certbot >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"arch" ]]; then
-        echo "更新包数据库..."
-        pacman -Sy --noconfirm >/dev/null 2>&1
-        # --needed 会跳过已安装的包，非常高效
-        echo "安装必需的包..."
-        pacman -S --noconfirm --needed wget curl unzip tar cronie socat ca-certificates pv >/dev/null 2>&1
-        pacman -S --noconfirm --needed certbot >/dev/null 2>&1 || true
+        need_install_pacman wget curl unzip tar cronie socat ca-certificates pv
+        need_install_pacman certbot >/dev/null 2>&1 || true
     fi
 }
 
@@ -316,8 +686,10 @@ command="/usr/local/v2node/v2node"
 command_args="server"
 command_user="root"
 
-pidfile="/run/v2node.pid"
-command_background="yes"
+# 进程崩溃后由 OpenRC supervise-daemon 自动拉起（无限重试，延迟 3 秒）
+supervisor="supervise-daemon"
+respawn_delay_seconds=3
+respawn_max=0
 
 depend() {
         need net
@@ -331,8 +703,11 @@ EOF
         cat <<EOF > /etc/systemd/system/v2node.service
 [Unit]
 Description=v2node Service
-After=network.target nss-lookup.target
-Wants=network.target
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+# 崩溃后不限制重启次数，避免连续崩溃触发 systemd 启动频率限制而停止拉起
+StartLimitIntervalSec=0
+StartLimitBurst=0
 
 [Service]
 User=root
@@ -344,8 +719,13 @@ LimitCORE=infinity
 LimitNOFILE=999999
 WorkingDirectory=/usr/local/v2node/
 ExecStart=/usr/local/v2node/v2node server
+# 进程崩溃/异常退出后 3 秒自动重启
 Restart=always
-RestartSec=10
+RestartSec=3
+TimeoutStartSec=30
+TimeoutStopSec=15
+KillMode=mixed
+OOMScoreAdjust=-500
 
 [Install]
 WantedBy=multi-user.target

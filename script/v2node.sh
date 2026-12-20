@@ -173,6 +173,7 @@ uninstall() {
         systemctl stop v2node
         systemctl disable v2node
         rm /etc/systemd/system/v2node.service -f
+        rm -rf /etc/systemd/system/v2node.service.d
         systemctl daemon-reload
         systemctl reset-failed
     fi
@@ -319,6 +320,32 @@ update_shell() {
 }
 
 # 0: running, 1: not running, 2: not installed
+ensure_restart_guard() {
+    [[ x"${release}" == x"alpine" ]] && return 0
+    local unit="/etc/systemd/system/v2node.service"
+    [[ -f "$unit" ]] || return 0
+    local dropin_dir="/etc/systemd/system/v2node.service.d"
+    local conf="${dropin_dir}/restart-guard.conf"
+    local tmp
+    tmp=$(mktemp) || return 0
+    cat > "$tmp" <<'EOF'
+[Unit]
+StartLimitIntervalSec=0
+StartLimitBurst=0
+
+[Service]
+Restart=always
+RestartSec=3
+EOF
+    mkdir -p "$dropin_dir"
+    if [[ ! -f "$conf" ]] || ! cmp -s "$tmp" "$conf"; then
+        cp "$tmp" "$conf"
+        chmod 644 "$conf"
+        systemctl daemon-reload
+    fi
+    rm -f "$tmp"
+}
+
 check_status() {
     if [[ ! -f /usr/local/v2node/v2node ]]; then
         return 2
@@ -560,6 +587,8 @@ show_menu() {
     esac
 }
 
+
+ensure_restart_guard
 
 if [[ $# > 0 ]]; then
     case $1 in
