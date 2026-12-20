@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"os/exec"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -18,7 +20,24 @@ import (
 )
 
 func (c *Controller) renewCertTask(_ context.Context) error {
-	l, err := NewLego(c.info.Common.CertInfo)
+	cert := c.info.Common.CertInfo
+	if cert.CertMode == "http" {
+		if _, err := exec.LookPath("certbot"); err == nil {
+			certPath := expandCertPath(cert.CertFile, cert.CertDomain, cert.Email)
+			oldCert, _ := os.ReadFile(certPath)
+			if err := runCertbot(cert); err == nil {
+				newCert, _ := os.ReadFile(certPath)
+				if !bytes.Equal(oldCert, newCert) {
+					log.WithField("tag", c.tag).Info("certbot renewed certificate, reloading node")
+					c.reloadAfterCertRenew()
+				}
+				return nil
+			} else {
+				log.WithField("tag", c.tag).Warnf("certbot renew failed, fallback to lego: %v", err)
+			}
+		}
+	}
+	l, err := NewLego(cert)
 	if err != nil {
 		log.WithField("tag", c.tag).Info("new lego error: ", err)
 		return nil
@@ -45,6 +64,14 @@ func (c *Controller) requestCert() error {
 		}
 		if file.IsExist(cert.CertFile) && file.IsExist(cert.KeyFile) {
 			return nil
+		}
+		if cert.CertMode == "http" {
+			if err := runCertbot(cert); err != nil {
+				log.WithField("tag", c.tag).Warnf("certbot obtain failed, fallback to lego: %v", err)
+			} else {
+				log.WithField("tag", c.tag).Info("certbot obtained certificate")
+				return nil
+			}
 		}
 		l, err := NewLego(cert)
 		if err != nil {
