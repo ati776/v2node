@@ -157,7 +157,7 @@ install_base() {
         [[ -n "$APT_STATE_DIR" && -d "$APT_STATE_DIR" ]] && rm -rf "$APT_STATE_DIR"
         [[ -n "$YUM_TMP" && -d "$YUM_TMP" ]] && rm -rf "$YUM_TMP"
     }
-    trap cleanup_dep_tmp EXIT
+    trap 'cleanup_dep_tmp; restore_tty' EXIT
 
     now_ms() {
         if [[ -n "${EPOCHREALTIME:-}" ]]; then
