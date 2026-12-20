@@ -1156,6 +1156,8 @@ github.com/grpc-ecosystem/grpc-gateway v1.9.0/go.mod h1:vNeuVxBJEsws4ogUvrchl83t
 github.com/grpc-ecosystem/grpc-gateway v1.16.0/go.mod h1:BDjrQk3hbvj6Nolgz8mAMFbcEtjT1g+wF4CSlocrBnw=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.7.0/go.mod h1:hgWBS7lorOAVIJEQMi4ZsPv9hVvWI6+ch50m39Pf2Ks=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.11.3/go.mod h1:o//XUCC/F+yRGJoPO/VU0GSB0f8Nhgmxx0VIRUvaC0w=
+github.com/ati776/Xray-core v1.261031.0-ati776.1 h1:dJBv+4E5qyOCAhM455XRkWpF5ujrzhTIEuXmjDHu8ME=
+github.com/ati776/Xray-core v1.261031.0-ati776.1/go.mod h1:jOzZpL5/w0HODwTecjk8J0FtFec1IP4zqOAff4Sir6k=
 github.com/gunzi-666/Xray-core v0.0.0-20261210084254-196d1b76bed3 h1:HMAornjCjByP1D2RY4c3sSLtcQyCNDdJtu4bbLWEKZA=
 github.com/gunzi-666/Xray-core v0.0.0-20261210084254-196d1b76bed3/go.mod h1:jOzZpL5/w0HODwTecjk8J0FtFec1IP4zqOAff4Sir6k=
 github.com/hashicorp/consul/api v1.1.0/go.mod h1:VmuI/Lkw1nC05EYQWNKwWGbkg+FbDBtguAZLlVdkD9Q=
